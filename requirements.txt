@@ -1,0 +1,9 @@
+fastapi
+uvicorn[standard]
+pymupdf
+google-genai
+python-dotenv
+rapidfuzz
+python-multipart
+openai
+mistralai
