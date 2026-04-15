@@ -2,6 +2,7 @@
 llm.py
 ------
 Calls the Mistral API using the specific client.beta.conversations.start format.
+Dynamically extracts all fields and line items from the provided text.
 """
 
 import json
@@ -18,34 +19,6 @@ class LLMError(Exception):
     pass
 
 
-TARGET_FIELDS = [
-    "bill_number",
-    "date",
-    "due_date",
-    "vendor_name",
-    "vendor_address",
-    "customer_name",
-    "subtotal",
-    "tax",
-    "total_amount",
-    "payment_method",
-    "notes",
-]
-
-_FIELD_DESCRIPTIONS = """
-- bill_number:    Invoice or bill number / reference ID
-- date:           Bill issue date
-- due_date:       Payment due date
-- vendor_name:    Name of the business/company issuing the invoice (usually at the very top header, receiving the payment)
-- vendor_address: Full address of the vendor
-- customer_name:  Name of the client / customer / "Bill To" / "Invoice To" recipient who is paying the bill
-- subtotal:       Amount before tax (exact string from document)
-- tax:            Tax amount (exact string from document, e.g. GST, VAT)
-- total_amount:   Final total / grand total / net payable (exact string)
-- payment_method: Payment mode if mentioned
-- notes:          Any footer notes, payment terms, or remarks
-"""
-
 _MAX_TEXT_CHARS = 6000
 
 
@@ -55,29 +28,53 @@ def _build_prompt(text: str) -> str:
     return f"""You are a precise document parsing assistant. Extract structured fields from the bill/invoice text below.
 
 CRITICAL RULES — follow exactly:
-1. Return ONLY a raw JSON object. No markdown fences, no explanation, no extra text.
-2. Preserve the EXACT strings as they appear in the document (do not reformat dates, currency, etc.).
-   This is essential — the values will be used to locate text positions in the original PDF.
-3. If a field is not present, set its value to null.
-4. Do NOT include line items or tables — scalar fields only.
-5. VENDOR vs CUSTOMER: The Vendor is the business issuing the bill and getting paid (typically in the main header). The Customer is the person or business being billed (typically under labels like "Bill To", "Invoice To", "Customer"). Never swap them.
+1. Return ONLY a raw JSON object. No explanation, no markdown fences, no extra text.
+2. Preserve the EXACT strings as they appear in the document. Do not reformat currencies, numbers, or dates.
+3. Extract all general metadata (vendor, customer, dates, totals, notes) as top-level keys.
+4. VENDOR vs CUSTOMER: The Vendor is the business issuing the bill and getting paid. The Customer is the person/business being billed. Never swap them.
 
-Fields to extract:
-{_FIELD_DESCRIPTIONS}
+LINE ITEMS — CRITICAL:
+5. If the document has line items / products, extract them into a JSON array called "items".
+6. Each item object MUST use these exact field names (only include fields actually present):
+   - "description"  → the item name or description text
+   - "quantity"     → the qty/units column value
+   - "unit_price"   → the PER-UNIT price (rate, unit price, MRP per unit — NOT the row total)
+   - "line_total"   → the ROW total = quantity × unit_price (the rightmost amount column for that row)
+   - "hsn"          → HSN/SAC code if present
+   - "discount"     → discount amount/percentage if present
+   IMPORTANT: "unit_price" and "line_total" are DIFFERENT columns. unit_price is per unit. line_total is the row amount.
+   If quantity=1, unit_price and line_total may be the same number — still emit BOTH fields with the correct values.
 
-JSON schema (return exactly this structure):
+TOTALS — at invoice level (outside "items"):
+7. Use "subtotal" for the pre-tax total, "tax" for the tax amount/percentage, "total_amount" for the final payable amount.
+   These are DIFFERENT from any per-row "line_total" inside items.
+
+Example output structure (adapt to the actual document — omit fields not present):
 {{
-  "bill_number": "...",
-  "date": "...",
-  "due_date": "...",
   "vendor_name": "...",
   "vendor_address": "...",
   "customer_name": "...",
-  "subtotal": "...",
-  "tax": "...",
-  "total_amount": "...",
-  "payment_method": "...",
-  "notes": "..."
+  "customer_address": "...",
+  "invoice_number": "...",
+  "date": "...",
+  "due_date": "...",
+  "items": [
+    {{
+      "description": "...",
+      "quantity": "2",
+      "unit_price": "500",
+      "line_total": "1000"
+    }},
+    {{
+      "description": "...",
+      "quantity": "1",
+      "unit_price": "250",
+      "line_total": "250"
+    }}
+  ],
+  "subtotal": "1250",
+  "tax": "225",
+  "total_amount": "1475"
 }}
 
 Bill text:
@@ -89,36 +86,27 @@ Bill text:
 
 def _clean_response(raw: str) -> str:
     raw = raw.strip()
-    # Strip markdown code fences if the model wraps the JSON
     raw = re.sub(r"^```(?:json)?\s*", "", raw)
     raw = re.sub(r"\s*```$", "", raw)
     return raw.strip()
 
 
 def call_gemini(text: str) -> dict:
-    """
-    Extract bill fields using the requested Mistral mistralai.client beta API structure.
-    Function name kept as `call_gemini` to avoid changing main.py.
-    """
     if not API_KEY:
-        raise LLMError("MISTRAL_API_KEY is not set. Please specify it in your .env file or Render Dashboard environment variables.")
+        raise LLMError(
+            "MISTRAL_API_KEY is not set. Please specify it in your .env file "
+            "or Render Dashboard environment variables."
+        )
 
     client = Mistral(api_key=API_KEY)
-    
     prompt = _build_prompt(text)
 
-    # Replicating the exact structure requested
-    inputs = [
-        {
-            "role": "user",
-            "content": prompt
-        }
-    ]
+    inputs = [{"role": "user", "content": prompt}]
 
     completion_args = {
-        "temperature": 0.0,  # Highly recommended to be 0 for parsing/data extraction JSON
-        "max_tokens": 2048,
-        "top_p": 1
+        "temperature": 0.0,
+        "max_tokens": 4096,
+        "top_p": 1,
     }
 
     try:
@@ -130,8 +118,7 @@ def call_gemini(text: str) -> dict:
             tools=[],
         )
         print("Raw API response:", response)
-        
-        # Depending on SDK version, we safely extract the string content
+
         raw = ""
         if hasattr(response, "outputs") and len(response.outputs) > 0:
             raw = response.outputs[0].content
@@ -145,7 +132,6 @@ def call_gemini(text: str) -> dict:
             elif "choices" in response:
                 raw = response["choices"][0]["message"]["content"]
         else:
-            # Fallback
             raw = str(response)
 
     except Exception as e:
@@ -155,24 +141,31 @@ def call_gemini(text: str) -> dict:
         raise LLMError("Mistral API returned an empty response.")
 
     cleaned = _clean_response(raw)
-    
-    # Try parsing the JSON
+
+    # Unwrap single-element array if model wrapped the object
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        try:
+            arr = json.loads(cleaned)
+            if len(arr) > 0:
+                cleaned = json.dumps(arr[0])
+        except Exception:
+            pass
+
     try:
         data = json.loads(cleaned)
     except json.JSONDecodeError as e:
-        # One last ditch effort to regex out just the { ... } block
         match = re.search(r'(\{.*\})', cleaned, re.DOTALL)
         if match:
             try:
                 data = json.loads(match.group(1))
-            except:
-                raise LLMError(f"Failed to parse model response as JSON. Error: {e}. Raw: {cleaned[:400]}")
+            except Exception:
+                raise LLMError(
+                    f"Failed to parse model response as JSON. Error: {e}. Raw: {cleaned[:400]}"
+                )
         else:
-            raise LLMError(f"Failed to parse model response as JSON. Error: {e}. Raw: {cleaned[:400]}")
+            raise LLMError(
+                f"Failed to parse model response as JSON. Error: {e}. Raw: {cleaned[:400]}"
+            )
 
-    for field in TARGET_FIELDS:
-        if field not in data:
-            data[field] = None
-
-    print(f"[llm] Successfully extracted with Mistral API ({MODEL_NAME})")
+    print("[llm] Successfully extracted dynamic schema with Mistral API")
     return data
